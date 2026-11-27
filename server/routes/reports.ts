@@ -16,58 +16,56 @@ interface ReportFilters {
   status?: string;
 }
 
-function queryFilteredReportData(filters: ReportFilters) {
-  const db = getDb();
+async function queryFilteredReportData(filters: ReportFilters) {
+  const db = await getDb();
 
   const totalRegisteredStudents = Number(
-    (db.prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'student'").get() as { cnt: number }).cnt
+    (await db.get<{ cnt: number | string }>("SELECT COUNT(*) AS cnt FROM users WHERE role = 'student'"))?.cnt ?? 0
   );
   const totalActiveStudents = Number(
     (
-      db
-        .prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'student' AND status = 'active'")
-        .get() as { cnt: number }
-    ).cnt
+      await db.get<{ cnt: number | string }>(
+        "SELECT COUNT(*) AS cnt FROM users WHERE role = 'student' AND status = 'active'"
+      )
+    )?.cnt ?? 0
   );
   const totalQuestionsCreated = Number(
-    (db.prepare('SELECT COUNT(*) AS cnt FROM questions').get() as { cnt: number }).cnt
+    (await db.get<{ cnt: number | string }>('SELECT COUNT(*) AS cnt FROM questions'))?.cnt ?? 0
   );
 
-  const allResponses = db
-    .prepare(
-      `SELECT
-         vr.id,
-         vr.student_user_id,
-         vr.question_id,
-         vr.duration_seconds,
-         vr.status,
-         vr.submitted_at,
-         u.full_name AS student_name,
-         u.email AS student_email,
-         sp.student_id_number,
-         q.title AS question_title,
-         q.content AS question_content,
-         q.difficulty,
-         q.category_id,
-         qc.name AS category_name,
-         t.final_transcript,
-         t.word_count,
-         e.score,
-         e.rating_label,
-         e.status AS evaluation_status,
-         e.evaluated_at,
-         af.feedback_text
-       FROM voice_responses vr
-       JOIN users u ON u.id = vr.student_user_id
-       LEFT JOIN student_profiles sp ON sp.user_id = u.id
-       JOIN questions q ON q.id = vr.question_id
-       JOIN question_categories qc ON qc.id = q.category_id
-       LEFT JOIN transcriptions t ON t.response_id = vr.id
-       LEFT JOIN evaluations e ON e.response_id = vr.id
-       LEFT JOIN admin_feedback af ON af.response_id = vr.id
-       ORDER BY vr.submitted_at DESC`
-    )
-    .all() as Array<Record<string, unknown>>;
+  const allResponses = await db.all<Record<string, unknown>>(
+    `SELECT
+       vr.id,
+       vr.student_user_id,
+       vr.question_id,
+       vr.duration_seconds,
+       vr.status,
+       vr.submitted_at,
+       u.full_name AS student_name,
+       u.email AS student_email,
+       sp.student_id_number,
+       q.title AS question_title,
+       q.content AS question_content,
+       q.difficulty,
+       q.category_id,
+       qc.name AS category_name,
+       t.final_transcript,
+       t.word_count,
+       e.score,
+       e.rating_label,
+       e.status AS evaluation_status,
+       e.evaluated_at,
+       af.feedback_text
+     FROM voice_responses vr
+     JOIN users u ON u.id = vr.student_user_id
+     LEFT JOIN student_profiles sp ON sp.user_id = u.id
+     JOIN questions q ON q.id = vr.question_id
+     JOIN question_categories qc ON qc.id = q.category_id
+     LEFT JOIN transcriptions t ON t.response_id = vr.id
+     LEFT JOIN evaluations e ON e.response_id = vr.id
+     LEFT JOIN admin_feedback af ON af.response_id = vr.id
+     ORDER BY vr.submitted_at DESC`
+  );
 
   const responses = allResponses.filter((r) => {
     const day = String(r.submitted_at).slice(0, 10);
@@ -93,22 +91,20 @@ function queryFilteredReportData(filters: ReportFilters) {
       ? Number((scoredList.reduce((acc, s) => acc + s, 0) / scoredList.length).toFixed(1))
       : null;
 
-  const studentRows = db
-    .prepare(
-      `SELECT
-         u.id,
-         u.full_name,
-         u.email,
-         u.status,
-         sp.student_id_number,
-         sp.grade_level,
-         sp.section
-       FROM users u
-       LEFT JOIN student_profiles sp ON sp.user_id = u.id
-       WHERE u.role = 'student'
-       ORDER BY u.full_name ASC`
-    )
-    .all() as Array<Record<string, unknown>>;
+  const studentRows = await db.all<Record<string, unknown>>(
+    `SELECT
+       u.id,
+       u.full_name,
+       u.email,
+       u.status,
+       sp.student_id_number,
+       sp.grade_level,
+       sp.section
+     FROM users u
+     LEFT JOIN student_profiles sp ON sp.user_id = u.id
+     WHERE u.role = 'student'
+     ORDER BY u.full_name ASC`
+  );
 
   const studentSummaries = studentRows
     .filter((s) => !filters.studentUserId || String(s.id) === String(filters.studentUserId))
@@ -152,7 +148,7 @@ function queryFilteredReportData(filters: ReportFilters) {
   };
 }
 
-router.get('/', (req, res) => {
+router.get('/', async (req, res) => {
   const filters: ReportFilters = {
     dateFrom: typeof req.query.dateFrom === 'string' ? req.query.dateFrom : undefined,
     dateTo: typeof req.query.dateTo === 'string' ? req.query.dateTo : undefined,
@@ -162,7 +158,7 @@ router.get('/', (req, res) => {
     categoryId: typeof req.query.categoryId === 'string' ? req.query.categoryId : undefined,
     status: typeof req.query.status === 'string' ? req.query.status : undefined,
   };
-  const data = queryFilteredReportData(filters);
+  const data = await queryFilteredReportData(filters);
   res.json(data);
 });
 
@@ -178,7 +174,7 @@ router.get('/export', async (req, res) => {
     status: typeof req.query.status === 'string' ? req.query.status : undefined,
   };
 
-  const data = queryFilteredReportData(filters);
+  const data = await queryFilteredReportData(filters);
 
   if (format === 'xlsx') {
     const workbook = new ExcelJS.Workbook();
@@ -283,27 +279,18 @@ router.get('/export', async (req, res) => {
     return;
   }
 
-  // PDF Export via PDFKit
   const doc = new PDFDocument({ margin: 45, size: 'A4' });
   res.setHeader('Content-Type', 'application/pdf');
   res.setHeader('Content-Disposition', 'attachment; filename="bidang-dila-ulat.pdf"');
   doc.pipe(res);
 
-  doc
-    .rect(0, 0, doc.page.width, 86)
-    .fill('#1D4ED8');
-  doc
-    .fillColor('#FFFFFF')
-    .fontSize(22)
-    .font('Helvetica-Bold')
-    .text('BIDANG-DILA', 45, 22);
+  doc.rect(0, 0, doc.page.width, 86).fill('#1D4ED8');
+  doc.fillColor('#FFFFFF').fontSize(22).font('Helvetica-Bold').text('BIDANG-DILA', 45, 22);
   doc
     .fontSize(10)
     .font('Helvetica')
     .text('Husay sa Pagsasalita, Lakas sa Pagpapahayag — Opisyal na Ulat ng Pagsusuri', 45, 50);
-  doc
-    .fontSize(9)
-    .text(`Petsa ng Paglabas: ${new Date().toLocaleString('en-PH')}`, 45, 65);
+  doc.fontSize(9).text(`Petsa ng Paglabas: ${new Date().toLocaleString('en-PH')}`, 45, 65);
 
   doc.moveDown(2.5);
   doc.fillColor('#0F172A').fontSize(14).font('Helvetica-Bold').text('Buod ng Datos', 45);

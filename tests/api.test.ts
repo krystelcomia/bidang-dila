@@ -7,6 +7,7 @@ import type { AddressInfo } from 'node:net';
 import type http from 'node:http';
 import { createApp } from '../server/app.js';
 import { closeDb } from '../server/db.js';
+import { initDatabase, resetSeedCache } from '../server/seed.js';
 
 let server: http.Server;
 let baseUrl = '';
@@ -77,10 +78,14 @@ before(async () => {
   tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bidang-dila-test-'));
   process.env.DATABASE_PATH = path.join(tempDir, 'test.db');
   process.env.AUDIO_STORAGE_DIR = path.join(tempDir, 'audio');
-  process.env.ALLOW_INSECURE_HTTP = 'true';
+  delete process.env.DATABASE_URL;
+  delete process.env.POSTGRES_URL;
+  delete process.env.BLOB_READ_WRITE_TOKEN;
   process.env.ADMIN_EMAIL = 'admin.test@bidangdila.edu.ph';
   process.env.ADMIN_USERNAME = 'admintest';
   process.env.ADMIN_PASSWORD = 'AdminTest@2026!';
+  resetSeedCache();
+  await initDatabase();
 
   const app = createApp();
   await new Promise<void>((resolve) => {
@@ -94,7 +99,7 @@ before(async () => {
 
 after(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
-  closeDb();
+  await closeDb();
   fs.rmSync(tempDir, { recursive: true, force: true });
 });
 
@@ -102,6 +107,17 @@ test('End-to-end Bidang-Dila auth, RBAC, Tagalog question delivery, voice upload
   const student1 = new CookieClient();
   const student2 = new CookieClient();
   const admin = new CookieClient();
+
+  // 0. Health & Vercel rewrite path normalization checks
+  const healthRes = await student1.json<{ ok: boolean; database: string; audioStorage: string }>(
+    '/api/health'
+  );
+  assert.equal(healthRes.status, 200);
+  assert.equal(healthRes.data.ok, true);
+
+  const vpathHealthRes = await student1.json<{ ok: boolean }>('/api/index?__vpath=health');
+  assert.equal(vpathHealthRes.status, 200);
+  assert.equal(vpathHealthRes.data.ok, true);
 
   // 1. Register student 1 -> auto authenticated immediately
   const regRes = await student1.json<{ user: { id: number; role: string; studentIdNumber: string } }>(

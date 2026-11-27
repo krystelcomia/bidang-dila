@@ -1,5 +1,3 @@
-import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
 import { Router } from 'express';
 import multer from 'multer';
@@ -13,8 +11,9 @@ import {
   verifyPassword,
   type AuthRequest,
 } from '../auth.js';
-import { getAudioStorageDir, getDb } from '../db.js';
+import { getDb, nowIso } from '../db.js';
 import { getSystemSettings } from '../seed.js';
+import { deleteAudioFiles, saveAudioFile } from '../storage.js';
 
 const router = Router();
 router.use(requireStudent);
@@ -47,14 +46,16 @@ function inferExtension(mimeType: string, originalName: string): string {
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 25 * 1024 * 1024, // 25MB max voice recording
+    fileSize: 25 * 1024 * 1024,
   },
 });
 
-function pickAndAssignRandomQuestion(studentUserId: number, excludeQuestionId?: number): Record<string, unknown> | null {
-  const db = getDb();
+async function pickAndAssignRandomQuestion(
+  studentUserId: number,
+  excludeQuestionId?: number
+): Promise<Record<string, unknown> | null> {
+  const db = await getDb();
 
-  // Check if there's an existing pending/in_progress assignment whose question is still active & published
   const existingQuery = excludeQuestionId
     ? `SELECT
          sqa.id AS assignment_id,
@@ -103,19 +104,18 @@ function pickAndAssignRandomQuestion(studentUserId: number, excludeQuestionId?: 
        LIMIT 1`;
 
   const existing = excludeQuestionId
-    ? (db.prepare(existingQuery).get(studentUserId, excludeQuestionId) as Record<string, unknown> | undefined)
-    : (db.prepare(existingQuery).get(studentUserId) as Record<string, unknown> | undefined);
+    ? await db.get<Record<string, unknown>>(existingQuery, studentUserId, excludeQuestionId)
+    : await db.get<Record<string, unknown>>(existingQuery, studentUserId);
 
   if (existing && !excludeQuestionId) {
     return existing;
   }
 
-  const settings = getSystemSettings();
+  const settings = await getSystemSettings();
   if (settings.question_assignment_mode !== 'random') {
     return existing ?? null;
   }
 
-  // Pick a random active & published question NOT yet answered by this student
   const candidateSql = excludeQuestionId
     ? `SELECT
          q.id,
@@ -156,145 +156,150 @@ function pickAndAssignRandomQuestion(studentUserId: number, excludeQuestionId?: 
        LIMIT 1`;
 
   const candidate = excludeQuestionId
-    ? (db.prepare(candidateSql).get(excludeQuestionId, studentUserId) as Record<string, unknown> | undefined)
-    : (db.prepare(candidateSql).get(studentUserId) as Record<string, unknown> | undefined);
+    ? await db.get<Record<string, unknown>>(candidateSql, excludeQuestionId, studentUserId)
+    : await db.get<Record<string, unknown>>(candidateSql, studentUserId);
 
   if (!candidate) {
     return existing ?? null;
   }
 
-  // If swapping from an existing pending random assignment, remove old uncompleted random assignment so pending queue stays clean
   if (excludeQuestionId) {
-    db.prepare(
+    await db.run(
       `DELETE FROM student_question_assignments
-       WHERE student_user_id = ? AND question_id = ? AND assignment_mode = 'random' AND status = 'pending'`
-    ).run(studentUserId, excludeQuestionId);
+       WHERE student_user_id = ? AND question_id = ? AND assignment_mode = 'random' AND status = 'pending'`,
+      studentUserId,
+      excludeQuestionId
+    );
   }
 
-  db.prepare(
-    `INSERT OR IGNORE INTO student_question_assignments (student_user_id, question_id, assignment_mode, status)
-     VALUES (?, ?, 'random', 'pending')`
-  ).run(studentUserId, Number(candidate.id));
+  await db.run(
+    `INSERT INTO student_question_assignments (student_user_id, question_id, assignment_mode, status, assigned_at)
+     VALUES (?, ?, 'random', 'pending', ?)
+     ON CONFLICT (student_user_id, question_id) DO NOTHING`,
+    studentUserId,
+    Number(candidate.id),
+    nowIso()
+  );
 
-  const assigned = db
-    .prepare(
-      `SELECT
-         sqa.id AS assignment_id,
-         sqa.assignment_mode,
-         sqa.status AS assignment_status,
-         sqa.allow_resubmit,
-         q.id,
-         q.title,
-         q.content,
-         q.difficulty,
-         q.prep_seconds,
-         q.created_at,
-         qc.id AS category_id,
-         qc.name AS category_name
-       FROM student_question_assignments sqa
-       JOIN questions q ON q.id = sqa.question_id
-       JOIN question_categories qc ON qc.id = q.category_id
-       WHERE sqa.student_user_id = ? AND sqa.question_id = ?`
-    )
-    .get(studentUserId, Number(candidate.id)) as Record<string, unknown> | undefined;
+  const assigned = await db.get<Record<string, unknown>>(
+    `SELECT
+       sqa.id AS assignment_id,
+       sqa.assignment_mode,
+       sqa.status AS assignment_status,
+       sqa.allow_resubmit,
+       q.id,
+       q.title,
+       q.content,
+       q.difficulty,
+       q.prep_seconds,
+       q.created_at,
+       qc.id AS category_id,
+       qc.name AS category_name
+     FROM student_question_assignments sqa
+     JOIN questions q ON q.id = sqa.question_id
+     JOIN question_categories qc ON qc.id = q.category_id
+     WHERE sqa.student_user_id = ? AND sqa.question_id = ?`,
+    studentUserId,
+    Number(candidate.id)
+  );
 
   return assigned ?? null;
 }
 
-router.get('/dashboard', (req: AuthRequest, res) => {
+router.get('/dashboard', async (req: AuthRequest, res) => {
   const userId = req.user!.id;
-  const db = getDb();
-  const settings = getSystemSettings();
+  const db = await getDb();
+  const settings = await getSystemSettings();
 
   const totalPublished = Number(
     (
-      db
-        .prepare("SELECT COUNT(*) AS cnt FROM questions WHERE status = 'active' AND is_published = 1")
-        .get() as { cnt: number }
-    ).cnt
+      await db.get<{ cnt: number | string }>(
+        "SELECT COUNT(*) AS cnt FROM questions WHERE status = 'active' AND is_published = 1"
+      )
+    )?.cnt ?? 0
   );
 
   const answeredDistinct = Number(
     (
-      db
-        .prepare('SELECT COUNT(DISTINCT question_id) AS cnt FROM voice_responses WHERE student_user_id = ?')
-        .get(userId) as { cnt: number }
-    ).cnt
+      await db.get<{ cnt: number | string }>(
+        'SELECT COUNT(DISTINCT question_id) AS cnt FROM voice_responses WHERE student_user_id = ?',
+        userId
+      )
+    )?.cnt ?? 0
   );
 
   const completedActivities = Number(
     (
-      db
-        .prepare('SELECT COUNT(*) AS cnt FROM voice_responses WHERE student_user_id = ?')
-        .get(userId) as { cnt: number }
-    ).cnt
+      await db.get<{ cnt: number | string }>(
+        'SELECT COUNT(*) AS cnt FROM voice_responses WHERE student_user_id = ?',
+        userId
+      )
+    )?.cnt ?? 0
   );
 
   let pendingQuestions = 0;
   if (settings.question_assignment_mode === 'random') {
     pendingQuestions = Number(
       (
-        db
-          .prepare(
-            `SELECT COUNT(*) AS cnt
-             FROM questions
-             WHERE status = 'active' AND is_published = 1
-               AND id NOT IN (SELECT question_id FROM voice_responses WHERE student_user_id = ?)`
-          )
-          .get(userId) as { cnt: number }
-      ).cnt
+        await db.get<{ cnt: number | string }>(
+          `SELECT COUNT(*) AS cnt
+           FROM questions
+           WHERE status = 'active' AND is_published = 1
+             AND id NOT IN (SELECT question_id FROM voice_responses WHERE student_user_id = ?)`,
+          userId
+        )
+      )?.cnt ?? 0
     );
   } else {
     pendingQuestions = Number(
       (
-        db
-          .prepare(
-            `SELECT COUNT(*) AS cnt
-             FROM student_question_assignments sqa
-             JOIN questions q ON q.id = sqa.question_id
-             WHERE sqa.student_user_id = ?
-               AND (sqa.status IN ('pending', 'in_progress') OR sqa.allow_resubmit = 1)
-               AND q.status = 'active' AND q.is_published = 1`
-          )
-          .get(userId) as { cnt: number }
-      ).cnt
+        await db.get<{ cnt: number | string }>(
+          `SELECT COUNT(*) AS cnt
+           FROM student_question_assignments sqa
+           JOIN questions q ON q.id = sqa.question_id
+           WHERE sqa.student_user_id = ?
+             AND (sqa.status IN ('pending', 'in_progress') OR sqa.allow_resubmit = 1)
+             AND q.status = 'active' AND q.is_published = 1`,
+          userId
+        )
+      )?.cnt ?? 0
     );
   }
 
-  const assignedQuestion = pickAndAssignRandomQuestion(userId);
+  const assignedQuestion = await pickAndAssignRandomQuestion(userId);
 
-  const recentResponses = db
-    .prepare(
-      `SELECT
-         vr.id,
-         vr.question_id,
-         vr.duration_seconds,
-         vr.status,
-         vr.submitted_at,
-         q.title AS question_title,
-         q.content AS question_content,
-         qc.name AS category_name,
-         t.final_transcript,
-         e.score,
-         e.rating_label,
-         e.status AS evaluation_status
-       FROM voice_responses vr
-       JOIN questions q ON q.id = vr.question_id
-       JOIN question_categories qc ON qc.id = q.category_id
-       LEFT JOIN transcriptions t ON t.response_id = vr.id
-       LEFT JOIN evaluations e ON e.response_id = vr.id
-       WHERE vr.student_user_id = ?
-       ORDER BY vr.submitted_at DESC
-       LIMIT 5`
-    )
-    .all(userId);
+  const recentResponses = await db.all(
+    `SELECT
+       vr.id,
+       vr.question_id,
+       vr.duration_seconds,
+       vr.status,
+       vr.submitted_at,
+       q.title AS question_title,
+       q.content AS question_content,
+       qc.name AS category_name,
+       t.final_transcript,
+       e.score,
+       e.rating_label,
+       e.status AS evaluation_status
+     FROM voice_responses vr
+     JOIN questions q ON q.id = vr.question_id
+     JOIN question_categories qc ON qc.id = q.category_id
+     LEFT JOIN transcriptions t ON t.response_id = vr.id
+     LEFT JOIN evaluations e ON e.response_id = vr.id
+     WHERE vr.student_user_id = ?
+     ORDER BY vr.submitted_at DESC
+     LIMIT 5`,
+    userId
+  );
 
   const unreadNotifications = Number(
     (
-      db
-        .prepare('SELECT COUNT(*) AS cnt FROM notifications WHERE recipient_user_id = ? AND is_read = 0')
-        .get(userId) as { cnt: number }
-    ).cnt
+      await db.get<{ cnt: number | string }>(
+        'SELECT COUNT(*) AS cnt FROM notifications WHERE recipient_user_id = ? AND is_read = 0',
+        userId
+      )
+    )?.cnt ?? 0
   );
 
   res.json({
@@ -315,9 +320,9 @@ router.get('/dashboard', (req: AuthRequest, res) => {
   });
 });
 
-router.post('/questions/next-random', (req: AuthRequest, res) => {
+router.post('/questions/next-random', async (req: AuthRequest, res) => {
   const userId = req.user!.id;
-  const settings = getSystemSettings();
+  const settings = await getSystemSettings();
   if (settings.question_assignment_mode !== 'random') {
     res.status(400).json({
       error: 'Nakaset ang sistema sa Manual Question Assignment ng Admin.',
@@ -325,86 +330,99 @@ router.post('/questions/next-random', (req: AuthRequest, res) => {
     return;
   }
   const currentId = Number(req.body?.excludeQuestionId) || undefined;
-  const nextQuestion = pickAndAssignRandomQuestion(userId, currentId);
+  const nextQuestion = await pickAndAssignRandomQuestion(userId, currentId);
   res.json({ assignedQuestion: nextQuestion });
 });
 
-router.get('/questions', (req: AuthRequest, res) => {
+router.get('/questions', async (req: AuthRequest, res) => {
   const userId = req.user!.id;
-  const db = getDb();
-  const settings = getSystemSettings();
+  const db = await getDb();
+  const settings = await getSystemSettings();
   const { categoryId, difficulty, status, search } = req.query;
 
-  const categories = db.prepare('SELECT id, name, slug FROM question_categories ORDER BY name ASC').all();
+  const categories = await db.all(
+    'SELECT id, name, slug FROM question_categories ORDER BY name ASC'
+  );
 
   let rows: Array<Record<string, unknown>>;
   if (settings.question_assignment_mode === 'random') {
-    rows = db
-      .prepare(
-        `SELECT
-           q.id,
-           q.title,
-           q.content,
-           q.difficulty,
-           q.prep_seconds,
-           q.created_at,
-           qc.id AS category_id,
-           qc.name AS category_name,
-           sqa.id AS assignment_id,
-           sqa.assignment_mode,
-           COALESCE(sqa.status, 'available') AS assignment_status,
-           COALESCE(sqa.allow_resubmit, 0) AS allow_resubmit,
-           (SELECT COUNT(*) FROM voice_responses vr WHERE vr.student_user_id = ? AND vr.question_id = q.id) AS attempt_count,
-           (SELECT MAX(submitted_at) FROM voice_responses vr WHERE vr.student_user_id = ? AND vr.question_id = q.id) AS last_submitted_at
-         FROM questions q
-         JOIN question_categories qc ON qc.id = q.category_id
-         LEFT JOIN student_question_assignments sqa
-           ON sqa.question_id = q.id AND sqa.student_user_id = ?
-         WHERE q.status = 'active' AND q.is_published = 1
-         ORDER BY
-           CASE WHEN attempt_count = 0 THEN 0 ELSE 1 END ASC,
-           q.created_at DESC`
-      )
-      .all(userId, userId, userId);
+    rows = await db.all(
+      `SELECT
+         q.id,
+         q.title,
+         q.content,
+         q.difficulty,
+         q.prep_seconds,
+         q.created_at,
+         qc.id AS category_id,
+         qc.name AS category_name,
+         sqa.id AS assignment_id,
+         sqa.assignment_mode,
+         COALESCE(sqa.status, 'available') AS assignment_status,
+         COALESCE(sqa.allow_resubmit, 0) AS allow_resubmit,
+         (SELECT COUNT(*) FROM voice_responses vr WHERE vr.student_user_id = ? AND vr.question_id = q.id) AS attempt_count,
+         (SELECT MAX(submitted_at) FROM voice_responses vr WHERE vr.student_user_id = ? AND vr.question_id = q.id) AS last_submitted_at
+       FROM questions q
+       JOIN question_categories qc ON qc.id = q.category_id
+       LEFT JOIN student_question_assignments sqa
+         ON sqa.question_id = q.id AND sqa.student_user_id = ?
+       WHERE q.status = 'active' AND q.is_published = 1
+       ORDER BY q.created_at DESC`,
+      userId,
+      userId,
+      userId
+    );
   } else {
-    rows = db
-      .prepare(
-        `SELECT
-           q.id,
-           q.title,
-           q.content,
-           q.difficulty,
-           q.prep_seconds,
-           q.created_at,
-           qc.id AS category_id,
-           qc.name AS category_name,
-           sqa.id AS assignment_id,
-           sqa.assignment_mode,
-           sqa.status AS assignment_status,
-           sqa.allow_resubmit,
-           (SELECT COUNT(*) FROM voice_responses vr WHERE vr.student_user_id = ? AND vr.question_id = q.id) AS attempt_count,
-           (SELECT MAX(submitted_at) FROM voice_responses vr WHERE vr.student_user_id = ? AND vr.question_id = q.id) AS last_submitted_at
-         FROM student_question_assignments sqa
-         JOIN questions q ON q.id = sqa.question_id
-         JOIN question_categories qc ON qc.id = q.category_id
-         WHERE sqa.student_user_id = ?
-           AND q.status = 'active' AND q.is_published = 1
-         ORDER BY
-           CASE WHEN sqa.status = 'completed' AND sqa.allow_resubmit = 0 THEN 1 ELSE 0 END ASC,
-           sqa.assigned_at DESC`
-      )
-      .all(userId, userId, userId);
+    rows = await db.all(
+      `SELECT
+         q.id,
+         q.title,
+         q.content,
+         q.difficulty,
+         q.prep_seconds,
+         q.created_at,
+         qc.id AS category_id,
+         qc.name AS category_name,
+         sqa.id AS assignment_id,
+         sqa.assignment_mode,
+         sqa.status AS assignment_status,
+         sqa.allow_resubmit,
+         (SELECT COUNT(*) FROM voice_responses vr WHERE vr.student_user_id = ? AND vr.question_id = q.id) AS attempt_count,
+         (SELECT MAX(submitted_at) FROM voice_responses vr WHERE vr.student_user_id = ? AND vr.question_id = q.id) AS last_submitted_at
+       FROM student_question_assignments sqa
+       JOIN questions q ON q.id = sqa.question_id
+       JOIN question_categories qc ON qc.id = q.category_id
+       WHERE sqa.student_user_id = ?
+         AND q.status = 'active' AND q.is_published = 1
+       ORDER BY sqa.assigned_at DESC`,
+      userId,
+      userId,
+      userId
+    );
   }
 
-  const filtered = rows.filter((r) => {
-    if (categoryId && String(r.category_id) !== String(categoryId)) return false;
-    if (difficulty && String(r.difficulty) !== String(difficulty)) return false;
-    const isAnswered = Number(r.attempt_count) > 0 && Number(r.allow_resubmit) !== 1;
+  const normalized = rows.map((r) => ({
+    ...r,
+    attempt_count: Number(r.attempt_count ?? 0),
+    allow_resubmit: Number(r.allow_resubmit ?? 0),
+  }));
+
+  normalized.sort((a, b) => {
+    const aDone = a.attempt_count > 0 && a.allow_resubmit !== 1 ? 1 : 0;
+    const bDone = b.attempt_count > 0 && b.allow_resubmit !== 1 ? 1 : 0;
+    return aDone - bDone;
+  });
+
+  const filtered = normalized.filter((r) => {
+    const row = r as Record<string, unknown>;
+    if (categoryId && String(row.category_id) !== String(categoryId)) return false;
+    if (difficulty && String(row.difficulty) !== String(difficulty)) return false;
+    const isAnswered = r.attempt_count > 0 && r.allow_resubmit !== 1;
     if (status === 'pending' && isAnswered) return false;
     if (status === 'answered' && !isAnswered) return false;
     if (typeof search === 'string' && search.trim()) {
       const term = search.trim().toLowerCase();
-      const hay = `${r.title} ${r.content} ${r.category_name}`.toLowerCase();
+      const hay = `${row.title} ${row.content} ${row.category_name}`.toLowerCase();
       if (!hay.includes(term)) return false;
     }
     return true;
@@ -417,7 +435,7 @@ router.get('/questions', (req: AuthRequest, res) => {
   });
 });
 
-router.get('/questions/:questionId', (req: AuthRequest, res) => {
+router.get('/questions/:questionId', async (req: AuthRequest, res) => {
   const userId = req.user!.id;
   const questionId = Number(req.params.questionId);
   if (!Number.isInteger(questionId) || questionId <= 0) {
@@ -425,53 +443,57 @@ router.get('/questions/:questionId', (req: AuthRequest, res) => {
     return;
   }
 
-  const db = getDb();
-  const settings = getSystemSettings();
+  const db = await getDb();
+  const settings = await getSystemSettings();
 
-  const question = db
-    .prepare(
-      `SELECT
-         q.id,
-         q.title,
-         q.content,
-         q.difficulty,
-         q.status,
-         q.is_published,
-         q.prep_seconds,
-         q.created_at,
-         qc.id AS category_id,
-         qc.name AS category_name
-       FROM questions q
-       JOIN question_categories qc ON qc.id = q.category_id
-       WHERE q.id = ?`
-    )
-    .get(questionId) as Record<string, unknown> | undefined;
+  const question = await db.get<Record<string, unknown>>(
+    `SELECT
+       q.id,
+       q.title,
+       q.content,
+       q.difficulty,
+       q.status,
+       q.is_published,
+       q.prep_seconds,
+       q.created_at,
+       qc.id AS category_id,
+       qc.name AS category_name
+     FROM questions q
+     JOIN question_categories qc ON qc.id = q.category_id
+     WHERE q.id = ?`,
+    questionId
+  );
 
   if (!question || question.status !== 'active' || Number(question.is_published) !== 1) {
     res.status(404).json({ error: 'Hindi available o hindi naka-publish ang tanong na ito.' });
     return;
   }
 
-  const assignment = db
-    .prepare(
-      `SELECT id, assignment_mode, status, allow_resubmit
-       FROM student_question_assignments
-       WHERE student_user_id = ? AND question_id = ?`
-    )
-    .get(userId, questionId) as
-    | { id: number; assignment_mode: string; status: string; allow_resubmit: number }
-    | undefined;
+  const assignment = await db.get<{
+    id: number;
+    assignment_mode: string;
+    status: string;
+    allow_resubmit: number;
+  }>(
+    `SELECT id, assignment_mode, status, allow_resubmit
+     FROM student_question_assignments
+     WHERE student_user_id = ? AND question_id = ?`,
+    userId,
+    questionId
+  );
 
   if (settings.question_assignment_mode === 'manual' && !assignment) {
     res.status(403).json({ error: 'Ang tanong na ito ay hindi nakatalaga sa iyo.' });
     return;
   }
 
-  const existingResponse = db
-    .prepare('SELECT COUNT(*) AS cnt FROM voice_responses WHERE student_user_id = ? AND question_id = ?')
-    .get(userId, questionId) as { cnt: number };
+  const existingResponse = await db.get<{ cnt: number | string }>(
+    'SELECT COUNT(*) AS cnt FROM voice_responses WHERE student_user_id = ? AND question_id = ?',
+    userId,
+    questionId
+  );
 
-  const alreadySubmitted = Number(existingResponse.cnt) > 0;
+  const alreadySubmitted = Number(existingResponse?.cnt ?? 0) > 0;
   const allowResubmit = assignment ? Number(assignment.allow_resubmit) === 1 : false;
 
   res.json({
@@ -487,7 +509,7 @@ router.get('/questions/:questionId', (req: AuthRequest, res) => {
   });
 });
 
-router.post('/responses', upload.single('audio'), (req: AuthRequest, res) => {
+router.post('/responses', upload.single('audio'), async (req: AuthRequest, res) => {
   const userId = req.user!.id;
   const file = req.file;
   const questionId = Number(req.body?.questionId);
@@ -519,25 +541,24 @@ router.post('/responses', upload.single('audio'), (req: AuthRequest, res) => {
     return;
   }
 
-  const db = getDb();
-  const settings = getSystemSettings();
+  const db = await getDb();
+  const settings = await getSystemSettings();
 
-  const question = db
-    .prepare(
-      "SELECT id, title, status, is_published FROM questions WHERE id = ? AND status = 'active' AND is_published = 1"
-    )
-    .get(questionId) as { id: number; title: string } | undefined;
+  const question = await db.get<{ id: number; title: string }>(
+    "SELECT id, title FROM questions WHERE id = ? AND status = 'active' AND is_published = 1",
+    questionId
+  );
 
   if (!question) {
     res.status(404).json({ error: 'Hindi available ang tanong na ito.' });
     return;
   }
 
-  const assignment = db
-    .prepare(
-      'SELECT id, allow_resubmit FROM student_question_assignments WHERE student_user_id = ? AND question_id = ?'
-    )
-    .get(userId, questionId) as { id: number; allow_resubmit: number } | undefined;
+  const assignment = await db.get<{ id: number; allow_resubmit: number }>(
+    'SELECT id, allow_resubmit FROM student_question_assignments WHERE student_user_id = ? AND question_id = ?',
+    userId,
+    questionId
+  );
 
   if (settings.question_assignment_mode === 'manual' && !assignment) {
     res.status(403).json({ error: 'Hindi nakatalaga sa iyo ang tanong na ito.' });
@@ -546,10 +567,12 @@ router.post('/responses', upload.single('audio'), (req: AuthRequest, res) => {
 
   const existingAttempts = Number(
     (
-      db
-        .prepare('SELECT COUNT(*) AS cnt FROM voice_responses WHERE student_user_id = ? AND question_id = ?')
-        .get(userId, questionId) as { cnt: number }
-    ).cnt
+      await db.get<{ cnt: number | string }>(
+        'SELECT COUNT(*) AS cnt FROM voice_responses WHERE student_user_id = ? AND question_id = ?',
+        userId,
+        questionId
+      )
+    )?.cnt ?? 0
   );
 
   if (existingAttempts > 0 && (!assignment || Number(assignment.allow_resubmit) !== 1)) {
@@ -566,68 +589,95 @@ router.post('/responses', upload.single('audio'), (req: AuthRequest, res) => {
     ? effectiveFinal.split(/\s+/).filter(Boolean).length
     : 0;
 
-  const storageDir = getAudioStorageDir();
   const ext = inferExtension(file.mimetype, file.originalname);
-  const storageKey = `${crypto.randomUUID()}${ext}`;
-  const fullPath = path.join(storageDir, storageKey);
-  fs.writeFileSync(fullPath, file.buffer);
+  const { storageKey } = await saveAudioFile({
+    buffer: file.buffer,
+    mimeType: file.mimetype,
+    extension: ext,
+  });
 
+  const now = nowIso();
   let responseId = 0;
 
   try {
-    db.exec('BEGIN');
+    responseId = await db.transaction(async (tx) => {
+      let assignmentId = assignment?.id ?? null;
+      if (!assignmentId) {
+        const assignRes = await tx.get<{ id: number }>(
+          `INSERT INTO student_question_assignments (student_user_id, question_id, assignment_mode, status, assigned_at, completed_at)
+           VALUES (?, ?, 'random', 'completed', ?, ?)
+           RETURNING id`,
+          userId,
+          questionId,
+          now,
+          now
+        );
+        assignmentId = Number(assignRes!.id);
+      } else {
+        await tx.run(
+          `UPDATE student_question_assignments
+           SET status = 'completed', allow_resubmit = 0, completed_at = ?
+           WHERE id = ?`,
+          now,
+          assignmentId
+        );
+      }
 
-    let assignmentId = assignment?.id ?? null;
-    if (!assignmentId) {
-      const assignRes = db
-        .prepare(
-          `INSERT INTO student_question_assignments (student_user_id, question_id, assignment_mode, status, completed_at)
-           VALUES (?, ?, 'random', 'completed', datetime('now'))`
-        )
-        .run(userId, questionId);
-      assignmentId = Number(assignRes.lastInsertRowid);
-    } else {
-      db.prepare(
-        `UPDATE student_question_assignments
-         SET status = 'completed', allow_resubmit = 0, completed_at = datetime('now')
-         WHERE id = ?`
-      ).run(assignmentId);
-    }
+      const respRow = await tx.get<{ id: number }>(
+        `INSERT INTO voice_responses (student_user_id, question_id, assignment_id, attempt_number, duration_seconds, status, submitted_at)
+         VALUES (?, ?, ?, ?, ?, 'pending_review', ?)
+         RETURNING id`,
+        userId,
+        questionId,
+        assignmentId,
+        existingAttempts + 1,
+        durationSeconds,
+        now
+      );
 
-    const respRes = db
-      .prepare(
-        `INSERT INTO voice_responses (student_user_id, question_id, assignment_id, attempt_number, duration_seconds, status)
-         VALUES (?, ?, ?, ?, ?, 'pending_review')`
-      )
-      .run(userId, questionId, assignmentId, existingAttempts + 1, durationSeconds);
+      const newRespId = Number(respRow!.id);
 
-    responseId = Number(respRes.lastInsertRowid);
+      await tx.run(
+        `INSERT INTO audio_file_references (response_id, storage_key, original_filename, mime_type, file_size_bytes, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        newRespId,
+        storageKey,
+        file.originalname || `recording${ext}`,
+        file.mimetype,
+        file.size,
+        now
+      );
 
-    db.prepare(
-      `INSERT INTO audio_file_references (response_id, storage_key, original_filename, mime_type, file_size_bytes)
-       VALUES (?, ?, ?, ?, ?)`
-    ).run(responseId, storageKey, file.originalname || `recording${ext}`, file.mimetype, file.size);
+      await tx.run(
+        `INSERT INTO transcriptions (response_id, raw_transcript, final_transcript, language_code, recognition_method, word_count, was_edited, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        newRespId,
+        effectiveRaw,
+        effectiveFinal,
+        languageCode,
+        recognitionMethod,
+        wordCount,
+        wasEdited,
+        now,
+        now
+      );
 
-    db.prepare(
-      `INSERT INTO transcriptions (response_id, raw_transcript, final_transcript, language_code, recognition_method, word_count, was_edited)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(responseId, effectiveRaw, effectiveFinal, languageCode, recognitionMethod, wordCount, wasEdited);
+      await tx.run(
+        `INSERT INTO evaluations (response_id, status, criteria_scores_json, evaluated_at, updated_at)
+         VALUES (?, 'pending', '{}', ?, ?)`,
+        newRespId,
+        now,
+        now
+      );
 
-    db.prepare(
-      `INSERT INTO evaluations (response_id, status, criteria_scores_json)
-       VALUES (?, 'pending', '{}')`
-    ).run(responseId);
-
-    db.exec('COMMIT');
+      return newRespId;
+    });
   } catch (err) {
-    db.exec('ROLLBACK');
-    if (fs.existsSync(fullPath)) {
-      fs.unlinkSync(fullPath);
-    }
+    await deleteAudioFiles([storageKey]);
     throw err;
   }
 
-  notifyAllAdmins({
+  await notifyAllAdmins({
     type: 'new_response',
     title: 'Bagong Tugon sa Pagsasalita',
     message: `Nagsumite si ${req.user!.fullName} ng voice response para sa "${question.title}" at naghihintay ng pagsusuri.`,
@@ -635,7 +685,7 @@ router.post('/responses', upload.single('audio'), (req: AuthRequest, res) => {
     relatedEntityId: responseId,
   });
 
-  logActivity({
+  await logActivity({
     actorUserId: userId,
     actorRole: 'student',
     action: 'voice_response_submitted',
@@ -657,93 +707,92 @@ router.post('/responses', upload.single('audio'), (req: AuthRequest, res) => {
   });
 });
 
-router.get('/responses', (req: AuthRequest, res) => {
+router.get('/responses', async (req: AuthRequest, res) => {
   const userId = req.user!.id;
-  const db = getDb();
+  const db = await getDb();
 
-  const responses = db
-    .prepare(
-      `SELECT
-         vr.id,
-         vr.question_id,
-         vr.attempt_number,
-         vr.duration_seconds,
-         vr.status,
-         vr.submitted_at,
-         q.title AS question_title,
-         q.content AS question_content,
-         q.difficulty,
-         qc.name AS category_name,
-         afr.mime_type,
-         afr.file_size_bytes,
-         t.raw_transcript,
-         t.final_transcript,
-         t.language_code,
-         t.recognition_method,
-         t.word_count,
-         t.was_edited,
-         e.score,
-         e.rating_label,
-         e.criteria_scores_json,
-         e.status AS evaluation_status,
-         e.evaluated_at,
-         af.feedback_text,
-         COALESCE(sqa.allow_resubmit, 0) AS allow_resubmit
-       FROM voice_responses vr
-       JOIN questions q ON q.id = vr.question_id
-       JOIN question_categories qc ON qc.id = q.category_id
-       LEFT JOIN audio_file_references afr ON afr.response_id = vr.id
-       LEFT JOIN transcriptions t ON t.response_id = vr.id
-       LEFT JOIN evaluations e ON e.response_id = vr.id
-       LEFT JOIN admin_feedback af ON af.response_id = vr.id
-       LEFT JOIN student_question_assignments sqa ON sqa.id = vr.assignment_id
-       WHERE vr.student_user_id = ?
-       ORDER BY vr.submitted_at DESC`
-    )
-    .all(userId);
+  const responses = await db.all(
+    `SELECT
+       vr.id,
+       vr.question_id,
+       vr.attempt_number,
+       vr.duration_seconds,
+       vr.status,
+       vr.submitted_at,
+       q.title AS question_title,
+       q.content AS question_content,
+       q.difficulty,
+       qc.name AS category_name,
+       afr.mime_type,
+       afr.file_size_bytes,
+       t.raw_transcript,
+       t.final_transcript,
+       t.language_code,
+       t.recognition_method,
+       t.word_count,
+       t.was_edited,
+       e.score,
+       e.rating_label,
+       e.criteria_scores_json,
+       e.status AS evaluation_status,
+       e.evaluated_at,
+       af.feedback_text,
+       COALESCE(sqa.allow_resubmit, 0) AS allow_resubmit
+     FROM voice_responses vr
+     JOIN questions q ON q.id = vr.question_id
+     JOIN question_categories qc ON qc.id = q.category_id
+     LEFT JOIN audio_file_references afr ON afr.response_id = vr.id
+     LEFT JOIN transcriptions t ON t.response_id = vr.id
+     LEFT JOIN evaluations e ON e.response_id = vr.id
+     LEFT JOIN admin_feedback af ON af.response_id = vr.id
+     LEFT JOIN student_question_assignments sqa ON sqa.id = vr.assignment_id
+     WHERE vr.student_user_id = ?
+     ORDER BY vr.submitted_at DESC`,
+    userId
+  );
 
   res.json({ responses });
 });
 
-router.get('/responses/:id', (req: AuthRequest, res) => {
+router.get('/responses/:id', async (req: AuthRequest, res) => {
   const userId = req.user!.id;
   const responseId = Number(req.params.id);
-  const db = getDb();
+  const db = await getDb();
 
-  const response = db
-    .prepare(
-      `SELECT
-         vr.*,
-         q.title AS question_title,
-         q.content AS question_content,
-         q.difficulty,
-         qc.name AS category_name,
-         afr.mime_type,
-         afr.file_size_bytes,
-         t.raw_transcript,
-         t.final_transcript,
-         t.language_code,
-         t.recognition_method,
-         t.word_count,
-         t.was_edited,
-         e.score,
-         e.rating_label,
-         e.criteria_scores_json,
-         e.status AS evaluation_status,
-         e.evaluated_at,
-         af.feedback_text,
-         COALESCE(sqa.allow_resubmit, 0) AS allow_resubmit
-       FROM voice_responses vr
-       JOIN questions q ON q.id = vr.question_id
-       JOIN question_categories qc ON qc.id = q.category_id
-       LEFT JOIN audio_file_references afr ON afr.response_id = vr.id
-       LEFT JOIN transcriptions t ON t.response_id = vr.id
-       LEFT JOIN evaluations e ON e.response_id = vr.id
-       LEFT JOIN admin_feedback af ON af.response_id = vr.id
-       LEFT JOIN student_question_assignments sqa ON sqa.id = vr.assignment_id
-       WHERE vr.id = ? AND vr.student_user_id = ?`
-    )
-    .get(responseId, userId);
+  const response = await db.get(
+    `SELECT
+       vr.*,
+       q.title AS question_title,
+       q.content AS question_content,
+       q.difficulty,
+       qc.name AS category_name,
+       afr.mime_type,
+       afr.file_size_bytes,
+       t.raw_transcript,
+       t.final_transcript,
+       t.language_code,
+       t.recognition_method,
+       t.word_count,
+       t.was_edited,
+       e.score,
+       e.rating_label,
+       e.criteria_scores_json,
+       e.status AS evaluation_status,
+       e.evaluated_at,
+       af.feedback_text,
+       COALESCE(sqa.allow_resubmit, 0) AS allow_resubmit
+     FROM voice_responses vr
+     JOIN questions q ON q.id = vr.question_id
+     JOIN question_categories qc ON qc.id = q.category_id
+     LEFT JOIN audio_file_references afr ON afr.response_id = vr.id
+     LEFT JOIN transcriptions t ON t.response_id = vr.id
+     LEFT JOIN evaluations e ON e.response_id = vr.id
+     LEFT JOIN admin_feedback af ON af.response_id = vr.id
+     LEFT JOIN student_question_assignments sqa ON sqa.id = vr.assignment_id
+     WHERE vr.id = ? AND vr.student_user_id = ?`,
+    responseId,
+    userId
+  );
 
   if (!response) {
     res.status(404).json({ error: 'Hindi nahanap ang tugon.' });
@@ -753,106 +802,118 @@ router.get('/responses/:id', (req: AuthRequest, res) => {
   res.json({ response });
 });
 
-router.get('/history', (req: AuthRequest, res) => {
+router.get('/history', async (req: AuthRequest, res) => {
   const userId = req.user!.id;
-  const db = getDb();
+  const db = await getDb();
 
-  const summary = db
-    .prepare(
-      `SELECT
-         COUNT(vr.id) AS total_submissions,
-         COALESCE(SUM(vr.duration_seconds), 0) AS total_duration_seconds,
-         COALESCE(SUM(t.word_count), 0) AS total_words,
-         AVG(CASE WHEN e.status = 'evaluated' THEN e.score END) AS average_score
-       FROM voice_responses vr
-       LEFT JOIN transcriptions t ON t.response_id = vr.id
-       LEFT JOIN evaluations e ON e.response_id = vr.id
-       WHERE vr.student_user_id = ?`
-    )
-    .get(userId);
+  const rawSummary = await db.get<Record<string, unknown>>(
+    `SELECT
+       COUNT(vr.id) AS total_submissions,
+       COALESCE(SUM(vr.duration_seconds), 0) AS total_duration_seconds,
+       COALESCE(SUM(t.word_count), 0) AS total_words,
+       AVG(CASE WHEN e.status = 'evaluated' THEN e.score END) AS average_score
+     FROM voice_responses vr
+     LEFT JOIN transcriptions t ON t.response_id = vr.id
+     LEFT JOIN evaluations e ON e.response_id = vr.id
+     WHERE vr.student_user_id = ?`,
+    userId
+  );
 
-  const categoryBreakdown = db
-    .prepare(
-      `SELECT
-         qc.name AS category_name,
-         COUNT(vr.id) AS count,
-         AVG(CASE WHEN e.status = 'evaluated' THEN e.score END) AS avg_score
-       FROM voice_responses vr
-       JOIN questions q ON q.id = vr.question_id
-       JOIN question_categories qc ON qc.id = q.category_id
-       LEFT JOIN evaluations e ON e.response_id = vr.id
-       WHERE vr.student_user_id = ?
-       GROUP BY qc.id
-       ORDER BY count DESC`
-    )
-    .all(userId);
+  const summary = {
+    total_submissions: Number(rawSummary?.total_submissions ?? 0),
+    total_duration_seconds: Number(rawSummary?.total_duration_seconds ?? 0),
+    total_words: Number(rawSummary?.total_words ?? 0),
+    average_score:
+      rawSummary?.average_score !== null && rawSummary?.average_score !== undefined
+        ? Number(rawSummary.average_score)
+        : null,
+  };
 
-  const logs = db
-    .prepare(
-      `SELECT id, action, entity_type, entity_id, details_json, created_at
-       FROM activity_logs
-       WHERE actor_user_id = ?
-       ORDER BY created_at DESC
-       LIMIT 50`
-    )
-    .all(userId);
+  const rawCategories = await db.all<Record<string, unknown>>(
+    `SELECT
+       qc.name AS category_name,
+       COUNT(vr.id) AS count,
+       AVG(CASE WHEN e.status = 'evaluated' THEN e.score END) AS avg_score
+     FROM voice_responses vr
+     JOIN questions q ON q.id = vr.question_id
+     JOIN question_categories qc ON qc.id = q.category_id
+     LEFT JOIN evaluations e ON e.response_id = vr.id
+     WHERE vr.student_user_id = ?
+     GROUP BY qc.id, qc.name
+     ORDER BY count DESC`,
+    userId
+  );
 
-  const timeline = db
-    .prepare(
-      `SELECT
-         vr.id,
-         vr.submitted_at,
-         vr.duration_seconds,
-         vr.status,
-         q.title AS question_title,
-         qc.name AS category_name,
-         e.score,
-         e.rating_label,
-         e.status AS evaluation_status,
-         e.evaluated_at
-       FROM voice_responses vr
-       JOIN questions q ON q.id = vr.question_id
-       JOIN question_categories qc ON qc.id = q.category_id
-       LEFT JOIN evaluations e ON e.response_id = vr.id
-       WHERE vr.student_user_id = ?
-       ORDER BY vr.submitted_at DESC`
-    )
-    .all(userId);
+  const categoryBreakdown = rawCategories.map((c) => ({
+    category_name: String(c.category_name),
+    count: Number(c.count ?? 0),
+    avg_score: c.avg_score !== null && c.avg_score !== undefined ? Number(c.avg_score) : null,
+  }));
+
+  const logs = await db.all(
+    `SELECT id, action, entity_type, entity_id, details_json, created_at
+     FROM activity_logs
+     WHERE actor_user_id = ?
+     ORDER BY created_at DESC
+     LIMIT 50`,
+    userId
+  );
+
+  const timeline = await db.all(
+    `SELECT
+       vr.id,
+       vr.submitted_at,
+       vr.duration_seconds,
+       vr.status,
+       q.title AS question_title,
+       qc.name AS category_name,
+       e.score,
+       e.rating_label,
+       e.status AS evaluation_status,
+       e.evaluated_at
+     FROM voice_responses vr
+     JOIN questions q ON q.id = vr.question_id
+     JOIN question_categories qc ON qc.id = q.category_id
+     LEFT JOIN evaluations e ON e.response_id = vr.id
+     WHERE vr.student_user_id = ?
+     ORDER BY vr.submitted_at DESC`,
+    userId
+  );
 
   res.json({ summary, categoryBreakdown, logs, timeline });
 });
 
-router.get('/notifications', (req: AuthRequest, res) => {
-  const db = getDb();
-  const notifications = db
-    .prepare(
-      `SELECT id, type, title, message, related_entity_type, related_entity_id, is_read, created_at
-       FROM notifications
-       WHERE recipient_user_id = ?
-       ORDER BY created_at DESC
-       LIMIT 40`
-    )
-    .all(req.user!.id);
+router.get('/notifications', async (req: AuthRequest, res) => {
+  const db = await getDb();
+  const notifications = await db.all(
+    `SELECT id, type, title, message, related_entity_type, related_entity_id, is_read, created_at
+     FROM notifications
+     WHERE recipient_user_id = ?
+     ORDER BY created_at DESC
+     LIMIT 40`,
+    req.user!.id
+  );
 
   res.json({ notifications });
 });
 
-router.patch('/notifications/:id/read', (req: AuthRequest, res) => {
-  const db = getDb();
-  db.prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND recipient_user_id = ?').run(
+router.patch('/notifications/:id/read', async (req: AuthRequest, res) => {
+  const db = await getDb();
+  await db.run(
+    'UPDATE notifications SET is_read = 1 WHERE id = ? AND recipient_user_id = ?',
     Number(req.params.id),
     req.user!.id
   );
   res.json({ ok: true });
 });
 
-router.patch('/notifications/read-all', (req: AuthRequest, res) => {
-  const db = getDb();
-  db.prepare('UPDATE notifications SET is_read = 1 WHERE recipient_user_id = ?').run(req.user!.id);
+router.patch('/notifications/read-all', async (req: AuthRequest, res) => {
+  const db = await getDb();
+  await db.run('UPDATE notifications SET is_read = 1 WHERE recipient_user_id = ?', req.user!.id);
   res.json({ ok: true });
 });
 
-router.patch('/profile', (req: AuthRequest, res) => {
+router.patch('/profile', async (req: AuthRequest, res) => {
   const userId = req.user!.id;
   const { fullName, email, username, gradeLevel, section, bio, avatarColor } = req.body ?? {};
   const cleanName = typeof fullName === 'string' ? fullName.trim() : req.user!.fullName;
@@ -865,48 +926,43 @@ router.patch('/profile', (req: AuthRequest, res) => {
     return;
   }
 
-  const db = getDb();
-  const dupEmail = db
-    .prepare('SELECT id FROM users WHERE email = ? AND id != ?')
-    .get(cleanEmail, userId);
-  if (dupEmail) {
+  const db = await getDb();
+  if (await db.get('SELECT id FROM users WHERE email = ? AND id != ?', cleanEmail, userId)) {
     res.status(409).json({ error: 'Ginagamit na ng iba ang email address na ito.' });
     return;
   }
-  const dupUser = db
-    .prepare('SELECT id FROM users WHERE username = ? AND id != ?')
-    .get(cleanUsername, userId);
-  if (dupUser) {
+  if (await db.get('SELECT id FROM users WHERE username = ? AND id != ?', cleanUsername, userId)) {
     res.status(409).json({ error: 'Ginagamit na ng iba ang username na ito.' });
     return;
   }
 
-  db.exec('BEGIN');
-  try {
-    db.prepare(
+  const now = nowIso();
+  await db.transaction(async (tx) => {
+    await tx.run(
       `UPDATE users
-       SET full_name = ?, email = ?, username = ?, updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(cleanName, cleanEmail, cleanUsername, userId);
+       SET full_name = ?, email = ?, username = ?, updated_at = ?
+       WHERE id = ?`,
+      cleanName,
+      cleanEmail,
+      cleanUsername,
+      now,
+      userId
+    );
 
-    db.prepare(
+    await tx.run(
       `UPDATE student_profiles
-       SET grade_level = ?, section = ?, bio = ?, avatar_color = ?, updated_at = datetime('now')
-       WHERE user_id = ?`
-    ).run(
+       SET grade_level = ?, section = ?, bio = ?, avatar_color = ?, updated_at = ?
+       WHERE user_id = ?`,
       typeof gradeLevel === 'string' ? gradeLevel.trim() : req.user!.gradeLevel ?? '',
       typeof section === 'string' ? section.trim() : req.user!.section ?? '',
       typeof bio === 'string' ? bio.trim() : req.user!.bio ?? '',
       typeof avatarColor === 'string' ? avatarColor.trim() : req.user!.avatarColor ?? '#2563EB',
+      now,
       userId
     );
-    db.exec('COMMIT');
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
+  });
 
-  logActivity({
+  await logActivity({
     actorUserId: userId,
     actorRole: 'student',
     action: 'profile_updated',
@@ -918,7 +974,7 @@ router.patch('/profile', (req: AuthRequest, res) => {
   res.json({ ok: true, message: 'Na-update na ang iyong profile.' });
 });
 
-router.post('/change-password', (req: AuthRequest, res) => {
+router.post('/change-password', async (req: AuthRequest, res) => {
   const userId = req.user!.id;
   const { currentPassword, newPassword, confirmPassword } = req.body ?? {};
   if (typeof currentPassword !== 'string' || typeof newPassword !== 'string' || typeof confirmPassword !== 'string') {
@@ -926,10 +982,11 @@ router.post('/change-password', (req: AuthRequest, res) => {
     return;
   }
 
-  const db = getDb();
-  const row = db.prepare('SELECT password_hash FROM users WHERE id = ?').get(userId) as
-    | { password_hash: string }
-    | undefined;
+  const db = await getDb();
+  const row = await db.get<{ password_hash: string }>(
+    'SELECT password_hash FROM users WHERE id = ?',
+    userId
+  );
   if (!row || !verifyPassword(currentPassword, row.password_hash)) {
     res.status(400).json({ error: 'Mali ang kasalukuyang password.' });
     return;
@@ -945,12 +1002,14 @@ router.post('/change-password', (req: AuthRequest, res) => {
     return;
   }
 
-  db.prepare("UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?").run(
+  await db.run(
+    'UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?',
     hashPassword(newPassword),
+    nowIso(),
     userId
   );
 
-  logActivity({
+  await logActivity({
     actorUserId: userId,
     actorRole: 'student',
     action: 'password_changed',

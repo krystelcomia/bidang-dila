@@ -169,81 +169,127 @@ const INITIAL_QUESTIONS = [
   },
 ];
 
-export function initDatabase(): void {
-  const db = getDb();
+let initPromise: Promise<void> | null = null;
+let initializedKey: string | null = null;
 
-  // 1. Seed configured Admin account
-  const adminEmail = (process.env.ADMIN_EMAIL || 'admin@bidangdila.edu.ph').trim().toLowerCase();
-  const adminUsername = (process.env.ADMIN_USERNAME || 'admin').trim().toLowerCase();
-  const adminPassword = process.env.ADMIN_PASSWORD || 'Admin@BidangDila2026!';
-  const adminFullName = (process.env.ADMIN_FULL_NAME || 'Tagapangasiwa ng Bidang-Dila').trim();
-
-  let adminRow = db
-    .prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1")
-    .get() as { id: number } | undefined;
-
-  if (!adminRow) {
-    const existingCollision = db
-      .prepare('SELECT id FROM users WHERE email = ? OR username = ?')
-      .get(adminEmail, adminUsername) as { id: number } | undefined;
-
-    if (!existingCollision) {
-      const insertAdmin = db
-        .prepare(
-          `INSERT INTO users (email, username, password_hash, role, full_name, status)
-           VALUES (?, ?, ?, 'admin', ?, 'active')`
-        )
-        .run(adminEmail, adminUsername, hashPassword(adminPassword), adminFullName);
-      adminRow = { id: Number(insertAdmin.lastInsertRowid) };
-    }
-  }
-
-  // 2. Seed Filipino question categories
-  const insertCat = db.prepare(
-    `INSERT OR IGNORE INTO question_categories (name, slug, description) VALUES (?, ?, ?)`
-  );
-  for (const cat of INITIAL_CATEGORIES) {
-    insertCat.run(cat.name, cat.slug, cat.description);
-  }
-
-  // 3. Seed Filipino questions only if questions table is empty
-  const qCountRow = db.prepare('SELECT COUNT(*) AS cnt FROM questions').get() as { cnt: number };
-  if (Number(qCountRow.cnt) === 0) {
-    const getCatId = db.prepare('SELECT id FROM question_categories WHERE slug = ?');
-    const insertQuestion = db.prepare(
-      `INSERT INTO questions (title, content, category_id, difficulty, status, is_published, prep_seconds, created_by)
-       VALUES (?, ?, ?, ?, 'active', 1, ?, ?)`
-    );
-    for (const q of INITIAL_QUESTIONS) {
-      const cat = getCatId.get(q.categorySlug) as { id: number } | undefined;
-      if (cat) {
-        insertQuestion.run(q.title, q.content, Number(cat.id), q.difficulty, q.prepSeconds, adminRow?.id ?? null);
-      }
-    }
-  }
-
-  // 4. Seed default system settings
-  const defaultSettings: Record<keyof SystemSettings, unknown> = {
-    question_assignment_mode: 'random',
-    default_prep_seconds: 15,
-    allow_transcript_edit_before_submit: true,
-    evaluation_criteria: DEFAULT_EVALUATION_CRITERIA,
-  };
-
-  const insertSetting = db.prepare(
-    `INSERT OR IGNORE INTO system_settings (key, value_json) VALUES (?, ?)`
-  );
-  for (const [key, value] of Object.entries(defaultSettings)) {
-    insertSetting.run(key, JSON.stringify(value));
-  }
+export function resetSeedCache(): void {
+  initPromise = null;
+  initializedKey = null;
 }
 
-export function getSystemSettings(): SystemSettings {
-  const db = getDb();
-  const rows = db.prepare('SELECT key, value_json FROM system_settings').all() as Array<{
-    key: string;
-    value_json: string;
-  }>;
+export async function initDatabase(): Promise<void> {
+  const key =
+    process.env.DATABASE_URL_POOLED ||
+    process.env.DATABASE_URL ||
+    process.env.POSTGRES_URL ||
+    process.env.DATABASE_PATH ||
+    'default';
+
+  if (initializedKey === key && initPromise) {
+    return initPromise;
+  }
+
+  initializedKey = key;
+  initPromise = (async () => {
+    const db = await getDb();
+
+    // 1. Seed configured Admin account
+    const adminEmail = (process.env.ADMIN_EMAIL || 'admin@bidangdila.edu.ph').trim().toLowerCase();
+    const adminUsername = (process.env.ADMIN_USERNAME || 'admin').trim().toLowerCase();
+    const adminPassword = process.env.ADMIN_PASSWORD || 'Admin@BidangDila2026!';
+    const adminFullName = (process.env.ADMIN_FULL_NAME || 'Tagapangasiwa ng Bidang-Dila').trim();
+
+    let adminRow = await db.get<{ id: number }>("SELECT id FROM users WHERE role = 'admin' LIMIT 1");
+
+    if (!adminRow) {
+      const existingCollision = await db.get<{ id: number }>(
+        'SELECT id FROM users WHERE email = ? OR username = ?',
+        adminEmail,
+        adminUsername
+      );
+
+      if (!existingCollision) {
+        const inserted = await db.get<{ id: number }>(
+          `INSERT INTO users (email, username, password_hash, role, full_name, status)
+           VALUES (?, ?, ?, 'admin', ?, 'active')
+           RETURNING id`,
+          adminEmail,
+          adminUsername,
+          hashPassword(adminPassword),
+          adminFullName
+        );
+        if (inserted) {
+          adminRow = { id: Number(inserted.id) };
+        }
+      }
+    }
+
+    // 2. Seed Filipino question categories
+    for (const cat of INITIAL_CATEGORIES) {
+      await db.run(
+        `INSERT INTO question_categories (name, slug, description)
+         VALUES (?, ?, ?)
+         ON CONFLICT (slug) DO NOTHING`,
+        cat.name,
+        cat.slug,
+        cat.description
+      );
+    }
+
+    // 3. Seed Filipino questions only if questions table is empty
+    const qCountRow = await db.get<{ cnt: number | string }>('SELECT COUNT(*) AS cnt FROM questions');
+    if (Number(qCountRow?.cnt ?? 0) === 0) {
+      for (const q of INITIAL_QUESTIONS) {
+        const cat = await db.get<{ id: number }>(
+          'SELECT id FROM question_categories WHERE slug = ?',
+          q.categorySlug
+        );
+        if (cat) {
+          await db.run(
+            `INSERT INTO questions (title, content, category_id, difficulty, status, is_published, prep_seconds, created_by)
+             VALUES (?, ?, ?, ?, 'active', 1, ?, ?)`,
+            q.title,
+            q.content,
+            Number(cat.id),
+            q.difficulty,
+            q.prepSeconds,
+            adminRow?.id ?? null
+          );
+        }
+      }
+    }
+
+    // 4. Seed default system settings
+    const defaultSettings: Record<keyof SystemSettings, unknown> = {
+      question_assignment_mode: 'random',
+      default_prep_seconds: 15,
+      allow_transcript_edit_before_submit: true,
+      evaluation_criteria: DEFAULT_EVALUATION_CRITERIA,
+    };
+
+    for (const [settingKey, value] of Object.entries(defaultSettings)) {
+      await db.run(
+        `INSERT INTO system_settings (key, value_json)
+         VALUES (?, ?)
+         ON CONFLICT (key) DO NOTHING`,
+        settingKey,
+        JSON.stringify(value)
+      );
+    }
+  })().catch((err) => {
+    initPromise = null;
+    initializedKey = null;
+    throw err;
+  });
+
+  return initPromise;
+}
+
+export async function getSystemSettings(): Promise<SystemSettings> {
+  const db = await getDb();
+  const rows = await db.all<{ key: string; value_json: string }>(
+    'SELECT key, value_json FROM system_settings'
+  );
   const map = new Map<string, unknown>();
   for (const r of rows) {
     try {

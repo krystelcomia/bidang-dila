@@ -49,19 +49,23 @@ export function parseCookies(cookieHeader: string | undefined): Record<string, s
   return result;
 }
 
-export function createSessionForUser(
+export async function createSessionForUser(
   userId: number,
   rememberMe: boolean
-): { rawToken: string; maxAgeMs: number } {
-  const db = getDb();
+): Promise<{ rawToken: string; maxAgeMs: number }> {
+  const db = await getDb();
   const rawToken = crypto.randomBytes(32).toString('hex');
   const sessionHash = hashToken(rawToken);
   const ttlMs = rememberMe ? 30 * 24 * 60 * 60 * 1000 : 12 * 60 * 60 * 1000;
   const expiresAt = new Date(Date.now() + ttlMs).toISOString();
 
-  db.prepare(
-    'INSERT INTO sessions (id, user_id, remember_me, expires_at) VALUES (?, ?, ?, ?)'
-  ).run(sessionHash, userId, rememberMe ? 1 : 0, expiresAt);
+  await db.run(
+    'INSERT INTO sessions (id, user_id, remember_me, expires_at) VALUES (?, ?, ?, ?)',
+    sessionHash,
+    userId,
+    rememberMe ? 1 : 0,
+    expiresAt
+  );
 
   return { rawToken, maxAgeMs: ttlMs };
 }
@@ -91,10 +95,10 @@ export function clearSessionCookie(res: Response): void {
   });
 }
 
-export function resolveAuthenticatedUser(req: Request): {
+export async function resolveAuthenticatedUser(req: Request): Promise<{
   user: AuthenticatedUser | null;
   sessionId: string | null;
-} {
+}> {
   const cookies = parseCookies(req.headers.cookie);
   const rawToken = cookies[SESSION_COOKIE_NAME];
   if (!rawToken) {
@@ -102,30 +106,29 @@ export function resolveAuthenticatedUser(req: Request): {
   }
 
   const sessionHash = hashToken(rawToken);
-  const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT
-        s.id AS session_id,
-        s.expires_at,
-        u.id,
-        u.email,
-        u.username,
-        u.role,
-        u.full_name,
-        u.status,
-        u.created_at,
-        sp.student_id_number,
-        sp.grade_level,
-        sp.section,
-        sp.bio,
-        sp.avatar_color
-      FROM sessions s
-      JOIN users u ON u.id = s.user_id
-      LEFT JOIN student_profiles sp ON sp.user_id = u.id
-      WHERE s.id = ?`
-    )
-    .get(sessionHash) as Record<string, unknown> | undefined;
+  const db = await getDb();
+  const row = await db.get<Record<string, unknown>>(
+    `SELECT
+      s.id AS session_id,
+      s.expires_at,
+      u.id,
+      u.email,
+      u.username,
+      u.role,
+      u.full_name,
+      u.status,
+      u.created_at,
+      sp.student_id_number,
+      sp.grade_level,
+      sp.section,
+      sp.bio,
+      sp.avatar_color
+    FROM sessions s
+    JOIN users u ON u.id = s.user_id
+    LEFT JOIN student_profiles sp ON sp.user_id = u.id
+    WHERE s.id = ?`,
+    sessionHash
+  );
 
   if (!row) {
     return { user: null, sessionId: null };
@@ -133,7 +136,7 @@ export function resolveAuthenticatedUser(req: Request): {
 
   const expiresAt = String(row.expires_at);
   if (new Date(expiresAt).getTime() <= Date.now() || row.status !== 'active') {
-    db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionHash);
+    await db.run('DELETE FROM sessions WHERE id = ?', sessionHash);
     return { user: null, sessionId: null };
   }
 
@@ -156,8 +159,8 @@ export function resolveAuthenticatedUser(req: Request): {
   };
 }
 
-export function requireAuth(req: AuthRequest, res: Response, next: NextFunction): void {
-  const { user, sessionId } = resolveAuthenticatedUser(req);
+export async function requireAuth(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
+  const { user, sessionId } = await resolveAuthenticatedUser(req);
   if (!user || !sessionId) {
     res.status(401).json({ error: 'Hindi awtorisado. Mangyaring mag-login muna.' });
     return;
@@ -167,8 +170,8 @@ export function requireAuth(req: AuthRequest, res: Response, next: NextFunction)
   next();
 }
 
-export function requireAdmin(req: AuthRequest, res: Response, next: NextFunction): void {
-  requireAuth(req, res, () => {
+export async function requireAdmin(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
+  await requireAuth(req, res, () => {
     if (req.user?.role !== 'admin') {
       res.status(403).json({ error: 'Para lamang sa Admin ang pahinang ito.' });
       return;
@@ -177,8 +180,8 @@ export function requireAdmin(req: AuthRequest, res: Response, next: NextFunction
   });
 }
 
-export function requireStudent(req: AuthRequest, res: Response, next: NextFunction): void {
-  requireAuth(req, res, () => {
+export async function requireStudent(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
+  await requireAuth(req, res, () => {
     if (req.user?.role !== 'student') {
       res.status(403).json({ error: 'Para lamang sa Mag-aaral ang pahinang ito.' });
       return;
@@ -192,10 +195,10 @@ export function getClientIp(req: Request): string {
   if (typeof forwarded === 'string' && forwarded.length > 0) {
     return forwarded.split(',')[0].trim();
   }
-  return req.socket.remoteAddress || '';
+  return req.socket?.remoteAddress || '';
 }
 
-export function logActivity(params: {
+export async function logActivity(params: {
   actorUserId: number | null;
   actorRole: string;
   action: string;
@@ -203,12 +206,11 @@ export function logActivity(params: {
   entityId?: number | null;
   details?: Record<string, unknown>;
   ipAddress?: string;
-}): void {
-  const db = getDb();
-  db.prepare(
+}): Promise<void> {
+  const db = await getDb();
+  await db.run(
     `INSERT INTO activity_logs (actor_user_id, actor_role, action, entity_type, entity_id, details_json, ip_address)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run(
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
     params.actorUserId,
     params.actorRole,
     params.action,
@@ -219,19 +221,18 @@ export function logActivity(params: {
   );
 }
 
-export function createNotification(params: {
+export async function createNotification(params: {
   recipientUserId: number;
   type: string;
   title: string;
   message: string;
   relatedEntityType?: string | null;
   relatedEntityId?: number | null;
-}): void {
-  const db = getDb();
-  db.prepare(
+}): Promise<void> {
+  const db = await getDb();
+  await db.run(
     `INSERT INTO notifications (recipient_user_id, type, title, message, related_entity_type, related_entity_id)
-     VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(
+     VALUES (?, ?, ?, ?, ?, ?)`,
     params.recipientUserId,
     params.type,
     params.title,
@@ -241,19 +242,19 @@ export function createNotification(params: {
   );
 }
 
-export function notifyAllAdmins(params: {
+export async function notifyAllAdmins(params: {
   type: string;
   title: string;
   message: string;
   relatedEntityType?: string | null;
   relatedEntityId?: number | null;
-}): void {
-  const db = getDb();
-  const admins = db
-    .prepare("SELECT id FROM users WHERE role = 'admin' AND status = 'active'")
-    .all() as Array<{ id: number }>;
+}): Promise<void> {
+  const db = await getDb();
+  const admins = await db.all<{ id: number }>(
+    "SELECT id FROM users WHERE role = 'admin' AND status = 'active'"
+  );
   for (const admin of admins) {
-    createNotification({
+    await createNotification({
       recipientUserId: Number(admin.id),
       type: params.type,
       title: params.title,

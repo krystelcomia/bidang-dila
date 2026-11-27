@@ -4,6 +4,9 @@
   "private": true,
   "description": "Bidang-Dila — Filipino Voice Response and Speaking Assessment Platform",
   "type": "module",
+  "engines": {
+    "node": "24.x"
+  },
   "scripts": {
     "dev": "tsx watch server/index.ts",
     "build:client": "vite build",
@@ -14,6 +17,8 @@
     "test": "tsx --test tests/*.test.ts"
   },
   "dependencies": {
+    "@neondatabase/serverless": "^1.0.2",
+    "@vercel/blob": "^2.3.3",
     "dotenv": "^16.4.7",
     "exceljs": "^4.4.0",
     "express": "^5.1.0",

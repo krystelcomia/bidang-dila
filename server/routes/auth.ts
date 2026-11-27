@@ -15,7 +15,7 @@ import {
   verifyPassword,
   type AuthRequest,
 } from '../auth.js';
-import { getDb } from '../db.js';
+import { getDb, nowIso } from '../db.js';
 import { getSystemSettings } from '../seed.js';
 
 const router = Router();
@@ -23,9 +23,9 @@ const router = Router();
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const USERNAME_REGEX = /^[a-zA-Z0-9._-]{3,32}$/;
 
-router.get('/me', (req, res) => {
-  const { user } = resolveAuthenticatedUser(req);
-  const settings = getSystemSettings();
+router.get('/me', async (req, res) => {
+  const { user } = await resolveAuthenticatedUser(req);
+  const settings = await getSystemSettings();
   res.json({
     user,
     publicSettings: {
@@ -36,7 +36,7 @@ router.get('/me', (req, res) => {
   });
 });
 
-router.post('/register', (req, res) => {
+router.post('/register', async (req, res) => {
   const {
     fullName,
     studentId,
@@ -85,54 +85,57 @@ router.post('/register', (req, res) => {
     return;
   }
 
-  const db = getDb();
-  const existingEmail = db.prepare('SELECT id FROM users WHERE email = ?').get(cleanEmail);
-  if (existingEmail) {
+  const db = await getDb();
+  if (await db.get('SELECT id FROM users WHERE email = ?', cleanEmail)) {
     res.status(409).json({ error: 'Ginagamit na ang email address na ito.' });
     return;
   }
-  const existingUsername = db.prepare('SELECT id FROM users WHERE username = ?').get(cleanUsername);
-  if (existingUsername) {
+  if (await db.get('SELECT id FROM users WHERE username = ?', cleanUsername)) {
     res.status(409).json({ error: 'Ginagamit na ang username na ito.' });
     return;
   }
-  const existingStudentId = db
-    .prepare('SELECT id FROM student_profiles WHERE student_id_number = ?')
-    .get(cleanStudentId);
-  if (existingStudentId) {
+  if (await db.get('SELECT id FROM student_profiles WHERE student_id_number = ?', cleanStudentId)) {
     res.status(409).json({ error: 'May nakarehistro nang account gamit ang Student ID na ito.' });
     return;
   }
 
   const passwordHash = hashPassword(cleanPassword);
-  let createdUserId = 0;
+  const now = nowIso();
 
-  db.exec('BEGIN');
-  try {
-    const userResult = db
-      .prepare(
-        `INSERT INTO users (email, username, password_hash, role, full_name, status, last_login_at)
-         VALUES (?, ?, ?, 'student', ?, 'active', datetime('now'))`
-      )
-      .run(cleanEmail, cleanUsername, passwordHash, cleanName);
+  const createdUserId = await db.transaction(async (tx) => {
+    const userRow = await tx.get<{ id: number }>(
+      `INSERT INTO users (email, username, password_hash, role, full_name, status, last_login_at, created_at, updated_at)
+       VALUES (?, ?, ?, 'student', ?, 'active', ?, ?, ?)
+       RETURNING id`,
+      cleanEmail,
+      cleanUsername,
+      passwordHash,
+      cleanName,
+      now,
+      now,
+      now
+    );
 
-    createdUserId = Number(userResult.lastInsertRowid);
+    const newId = Number(userRow!.id);
 
-    db.prepare(
-      `INSERT INTO student_profiles (user_id, student_id_number, grade_level, section, avatar_color)
-       VALUES (?, ?, ?, ?, '#2563EB')`
-    ).run(createdUserId, cleanStudentId, cleanGrade, cleanSection);
+    await tx.run(
+      `INSERT INTO student_profiles (user_id, student_id_number, grade_level, section, avatar_color, created_at, updated_at)
+       VALUES (?, ?, ?, ?, '#2563EB', ?, ?)`,
+      newId,
+      cleanStudentId,
+      cleanGrade,
+      cleanSection,
+      now,
+      now
+    );
 
-    db.exec('COMMIT');
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
+    return newId;
+  });
 
-  const { rawToken, maxAgeMs } = createSessionForUser(createdUserId, true);
+  const { rawToken, maxAgeMs } = await createSessionForUser(createdUserId, true);
   setSessionCookie(req, res, rawToken, true, maxAgeMs);
 
-  notifyAllAdmins({
+  await notifyAllAdmins({
     type: 'new_student',
     title: 'Bagong Rehistradong Mag-aaral',
     message: `${cleanName} (${cleanStudentId}) ay matagumpay na nagparehistro sa Bidang-Dila.`,
@@ -140,7 +143,7 @@ router.post('/register', (req, res) => {
     relatedEntityId: createdUserId,
   });
 
-  logActivity({
+  await logActivity({
     actorUserId: createdUserId,
     actorRole: 'student',
     action: 'student_registered',
@@ -150,25 +153,25 @@ router.post('/register', (req, res) => {
     ipAddress: getClientIp(req),
   });
 
-  const user = {
-    id: createdUserId,
-    email: cleanEmail,
-    username: cleanUsername,
-    role: 'student' as const,
-    fullName: cleanName,
-    status: 'active' as const,
-    studentIdNumber: cleanStudentId,
-    gradeLevel: cleanGrade,
-    section: cleanSection,
-    bio: '',
-    avatarColor: '#2563EB',
-    createdAt: new Date().toISOString(),
-  };
-
-  res.status(201).json({ user });
+  res.status(201).json({
+    user: {
+      id: createdUserId,
+      email: cleanEmail,
+      username: cleanUsername,
+      role: 'student' as const,
+      fullName: cleanName,
+      status: 'active' as const,
+      studentIdNumber: cleanStudentId,
+      gradeLevel: cleanGrade,
+      section: cleanSection,
+      bio: '',
+      avatarColor: '#2563EB',
+      createdAt: now,
+    },
+  });
 });
 
-router.post('/login', (req, res) => {
+router.post('/login', async (req, res) => {
   const { identifier, password, rememberMe } = req.body ?? {};
   const cleanIdentifier = typeof identifier === 'string' ? identifier.trim().toLowerCase() : '';
   const cleanPassword = typeof password === 'string' ? password : '';
@@ -178,29 +181,29 @@ router.post('/login', (req, res) => {
     return;
   }
 
-  const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT
-        u.id,
-        u.email,
-        u.username,
-        u.password_hash,
-        u.role,
-        u.full_name,
-        u.status,
-        u.created_at,
-        sp.student_id_number,
-        sp.grade_level,
-        sp.section,
-        sp.bio,
-        sp.avatar_color
-      FROM users u
-      LEFT JOIN student_profiles sp ON sp.user_id = u.id
-      WHERE u.email = ? OR u.username = ?
-      LIMIT 1`
-    )
-    .get(cleanIdentifier, cleanIdentifier) as Record<string, unknown> | undefined;
+  const db = await getDb();
+  const row = await db.get<Record<string, unknown>>(
+    `SELECT
+      u.id,
+      u.email,
+      u.username,
+      u.password_hash,
+      u.role,
+      u.full_name,
+      u.status,
+      u.created_at,
+      sp.student_id_number,
+      sp.grade_level,
+      sp.section,
+      sp.bio,
+      sp.avatar_color
+    FROM users u
+    LEFT JOIN student_profiles sp ON sp.user_id = u.id
+    WHERE u.email = ? OR u.username = ?
+    LIMIT 1`,
+    cleanIdentifier,
+    cleanIdentifier
+  );
 
   if (!row || !verifyPassword(cleanPassword, String(row.password_hash))) {
     res.status(401).json({ error: 'Maling email/username o password.' });
@@ -215,13 +218,13 @@ router.post('/login', (req, res) => {
   }
 
   const userId = Number(row.id);
-  db.prepare("UPDATE users SET last_login_at = datetime('now') WHERE id = ?").run(userId);
+  await db.run('UPDATE users SET last_login_at = ? WHERE id = ?', nowIso(), userId);
 
   const remember = Boolean(rememberMe);
-  const { rawToken, maxAgeMs } = createSessionForUser(userId, remember);
+  const { rawToken, maxAgeMs } = await createSessionForUser(userId, remember);
   setSessionCookie(req, res, rawToken, remember, maxAgeMs);
 
-  logActivity({
+  await logActivity({
     actorUserId: userId,
     actorRole: String(row.role),
     action: 'user_login',
@@ -249,13 +252,13 @@ router.post('/login', (req, res) => {
   });
 });
 
-router.post('/logout', requireAuth, (req: AuthRequest, res) => {
-  const db = getDb();
+router.post('/logout', requireAuth, async (req: AuthRequest, res) => {
+  const db = await getDb();
   if (req.sessionId) {
-    db.prepare('DELETE FROM sessions WHERE id = ?').run(req.sessionId);
+    await db.run('DELETE FROM sessions WHERE id = ?', req.sessionId);
   }
   if (req.user) {
-    logActivity({
+    await logActivity({
       actorUserId: req.user.id,
       actorRole: req.user.role,
       action: 'user_logout',
@@ -268,7 +271,7 @@ router.post('/logout', requireAuth, (req: AuthRequest, res) => {
   res.json({ ok: true });
 });
 
-router.post('/forgot-password', (req, res) => {
+router.post('/forgot-password', async (req, res) => {
   const { identifier } = req.body ?? {};
   const cleanIdentifier = typeof identifier === 'string' ? identifier.trim().toLowerCase() : '';
   if (!cleanIdentifier) {
@@ -276,12 +279,12 @@ router.post('/forgot-password', (req, res) => {
     return;
   }
 
-  const db = getDb();
-  const user = db
-    .prepare('SELECT id, email, role, status FROM users WHERE email = ? OR username = ? LIMIT 1')
-    .get(cleanIdentifier, cleanIdentifier) as
-    | { id: number; email: string; role: string; status: string }
-    | undefined;
+  const db = await getDb();
+  const user = await db.get<{ id: number; email: string; role: string; status: string }>(
+    'SELECT id, email, role, status FROM users WHERE email = ? OR username = ? LIMIT 1',
+    cleanIdentifier,
+    cleanIdentifier
+  );
 
   let devResetUrl: string | undefined;
 
@@ -290,14 +293,18 @@ router.post('/forgot-password', (req, res) => {
     const tokenHash = hashToken(rawToken);
     const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
 
-    db.prepare('DELETE FROM password_reset_tokens WHERE user_id = ? AND used_at IS NULL').run(
+    await db.run(
+      'DELETE FROM password_reset_tokens WHERE user_id = ? AND used_at IS NULL',
       Number(user.id)
     );
-    db.prepare(
-      'INSERT INTO password_reset_tokens (user_id, token_hash, expires_at) VALUES (?, ?, ?)'
-    ).run(Number(user.id), tokenHash, expiresAt);
+    await db.run(
+      'INSERT INTO password_reset_tokens (user_id, token_hash, expires_at) VALUES (?, ?, ?)',
+      Number(user.id),
+      tokenHash,
+      expiresAt
+    );
 
-    logActivity({
+    await logActivity({
       actorUserId: Number(user.id),
       actorRole: user.role,
       action: 'password_reset_requested',
@@ -318,7 +325,7 @@ router.post('/forgot-password', (req, res) => {
   });
 });
 
-router.post('/reset-password', (req, res) => {
+router.post('/reset-password', async (req, res) => {
   const { token, password, confirmPassword } = req.body ?? {};
   const rawToken = typeof token === 'string' ? token.trim() : '';
   const newPassword = typeof password === 'string' ? password : '';
@@ -338,18 +345,21 @@ router.post('/reset-password', (req, res) => {
     return;
   }
 
-  const db = getDb();
+  const db = await getDb();
   const tokenHash = hashToken(rawToken);
-  const resetRow = db
-    .prepare(
-      `SELECT prt.id, prt.user_id, prt.expires_at, prt.used_at, u.role
-       FROM password_reset_tokens prt
-       JOIN users u ON u.id = prt.user_id
-       WHERE prt.token_hash = ?`
-    )
-    .get(tokenHash) as
-    | { id: number; user_id: number; expires_at: string; used_at: string | null; role: string }
-    | undefined;
+  const resetRow = await db.get<{
+    id: number;
+    user_id: number;
+    expires_at: string;
+    used_at: string | null;
+    role: string;
+  }>(
+    `SELECT prt.id, prt.user_id, prt.expires_at, prt.used_at, u.role
+     FROM password_reset_tokens prt
+     JOIN users u ON u.id = prt.user_id
+     WHERE prt.token_hash = ?`,
+    tokenHash
+  );
 
   if (!resetRow || resetRow.used_at || new Date(resetRow.expires_at).getTime() <= Date.now()) {
     res.status(400).json({ error: 'Hindi wasto o paso na ang reset token.' });
@@ -357,23 +367,24 @@ router.post('/reset-password', (req, res) => {
   }
 
   const passwordHash = hashPassword(newPassword);
-  db.exec('BEGIN');
-  try {
-    db.prepare("UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?").run(
+  const now = nowIso();
+
+  await db.transaction(async (tx) => {
+    await tx.run(
+      'UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?',
       passwordHash,
+      now,
       Number(resetRow.user_id)
     );
-    db.prepare("UPDATE password_reset_tokens SET used_at = datetime('now') WHERE id = ?").run(
+    await tx.run(
+      'UPDATE password_reset_tokens SET used_at = ? WHERE id = ?',
+      now,
       Number(resetRow.id)
     );
-    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(Number(resetRow.user_id));
-    db.exec('COMMIT');
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
+    await tx.run('DELETE FROM sessions WHERE user_id = ?', Number(resetRow.user_id));
+  });
 
-  logActivity({
+  await logActivity({
     actorUserId: Number(resetRow.user_id),
     actorRole: resetRow.role,
     action: 'password_reset_completed',

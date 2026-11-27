@@ -1,8 +1,10 @@
 import 'dotenv/config';
 import { attachStaticClient, createApp } from './app.js';
+import { initDatabase } from './seed.js';
 
 async function startServer() {
   const port = Number(process.env.PORT) || 3000;
+  await initDatabase();
   const app = createApp();
 
   if (process.env.NODE_ENV === 'production') {

@@ -30,6 +30,12 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
   }
 
   if (!res.ok) {
+    if (res.status === 413) {
+      throw new ApiError(
+        'Masyadong malaki ang voice recording file (> 4.5 MB) para sa kasalukuyang upload limit. Subukang mag-record ng mas maikling sagot.',
+        413
+      );
+    }
     const errMsg =
       data && typeof data === 'object' && 'error' in data
         ? String((data as { error: string }).error)

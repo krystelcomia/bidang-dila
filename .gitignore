@@ -2,5 +2,7 @@ node_modules/
 dist/
 data/
 storage/
+.vercel/
 .env
+.env.local
 *.log
